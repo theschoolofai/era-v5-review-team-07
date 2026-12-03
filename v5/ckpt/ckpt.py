@@ -282,18 +282,26 @@ def shard_place(t: torch.Tensor):
 
 FP_M = 2 ** 31 - 1          # a prime; every sum below stays far inside int64, so the arithmetic is exact
 FP_CHUNK = 1 << 22          # elements per pass: bounds the extra GPU memory to about 200 MB
-_WORD = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int32}
+# Fingerprint version, recorded in the manifest ("fingerprint"); a manifest without it was written with version 1.
+#   1: 32-bit words. A word spans 2**32 > FP_M, so two words that differ by exactly FP_M sum the same: 1.0 and
+#      -0.99999994 (fp32) had equal fingerprints (review Team 7, C1).
+#   2: 16-bit words. Every word is < 2**16 < FP_M, so a change of any single word always changes both sums.
+FP_VERSION = 2
+_WORD_BYTES = {1: 4, 2: 2}
+_WORD = {1: torch.uint8, 2: torch.int16, 4: torch.int32}     # word size in bytes -> the dtype to view the bits as
 
 
-def _fingerprint_piece(loc: torch.Tensor, off: tuple, shape: tuple) -> torch.Tensor:
+def _fingerprint_piece(loc: torch.Tensor, off: tuple, shape: tuple, version: int = None) -> torch.Tensor:
     """Two sums over the raw bits of this piece, each word weighted by its position in the FULL tensor."""
+    version = version or FP_VERSION
     t = loc.detach().contiguous()
     if t.dtype == torch.bool:
         t = t.to(torch.uint8)
-    per = max(1, t.element_size() // 4)                     # 64-bit values are two 32-bit words
-    words = t.reshape(*t.shape, 1).view(_WORD[t.element_size()]).reshape(*t.shape, per) if t.dim() else \
-        t.reshape(1, 1).view(_WORD[t.element_size()]).reshape(per)
-    mask = (1 << (8 * min(t.element_size(), 4))) - 1
+    wb = min(t.element_size(), _WORD_BYTES[version])        # bytes per word: a value is element_size // wb words
+    per = t.element_size() // wb
+    words = t.reshape(*t.shape, 1).view(_WORD[wb]).reshape(*t.shape, per) if t.dim() else \
+        t.reshape(1, 1).view(_WORD[wb]).reshape(per)
+    mask = (1 << (8 * wb)) - 1
     strides = [1] * len(shape)
     for d in range(len(shape) - 2, -1, -1):
         strides[d] = strides[d + 1] * shape[d + 1]
@@ -315,7 +323,7 @@ def _fingerprint_piece(loc: torch.Tensor, off: tuple, shape: tuple) -> torch.Ten
     return acc % FP_M
 
 
-def fingerprints(sd, keys=None) -> dict:
+def fingerprints(sd, keys=None, version: int = None) -> dict:
     """{key: "h1-h2"} for the LOGICAL tensors, the same at any world size or sharding (ADR 0001 §8).
 
     In simple words: every rank adds up its own piece, weighting each number by its place in the full tensor,
@@ -336,17 +344,18 @@ def fingerprints(sd, keys=None) -> dict:
         if not hasattr(t, "placements"):
             add = rank() == u[k][2]                      # a plain tensor counts once: the lowest rank holding it (DDP: rank 0, as before)
         if add and loc.numel():
-            out[i] = _fingerprint_piece(loc, off, tuple(t.shape)).to(dev)
+            out[i] = _fingerprint_piece(loc, off, tuple(t.shape), version).to(dev)
     if dist.is_initialized():
         coll.all_reduce(out, op=dist.ReduceOp.SUM)
     out = (out % FP_M).tolist()
     return {k: f"{a:08x}-{b:08x}" for k, (a, b) in zip(names, out)}
 
 
-def state_digest(sd) -> str:
-    """One hash over every tensor's name, dtype, shape and fingerprint. Equal digest = identical state."""
+def state_digest(sd, version: int = None) -> str:
+    """One hash over every tensor's name, dtype, shape and fingerprint. Equal digest = identical state.
+    version: the fingerprint version (FP_VERSION for a save; the manifest's "fingerprint", default 1, for a restore)."""
     h = hashlib.sha256()
-    fp = fingerprints(sd)
+    fp = fingerprints(sd, version=version)
     for k, (shape, dt, _) in sorted(union_spec(sd).items()):     # X38: the union over ranks (same string as before for replicated keys)
         h.update(f"{k}|{dt}|{tuple(shape)}|{fp[k]};".encode())
     return h.hexdigest()
@@ -743,6 +752,7 @@ class Checkpointer:
                 "env": env_manifest(self.config_path, self.code_paths),
                 "keys": ukeys,
                 "state_digest": digest,
+                "fingerprint": FP_VERSION,     # how state_digest and "frozen" were computed (review Team 7, C1)
                 "scalars": scalar_state(state),
                 "optim_state_absent": uabsent,
                 "frozen": {k[len("model."):]: v for k, v in frozen.items()},
@@ -1023,7 +1033,8 @@ class Checkpointer:
         if self.view is not None:
             restored = self.view.to_logical(restored)
         problems = []
-        digest = state_digest(restored)
+        fpv = man.get("fingerprint", 1)                  # manifests before C1 have no field: version 1
+        digest = state_digest(restored, fpv)
         if digest != man["state_digest"]:
             problems.append(f"state digest saved={man['state_digest']} restored={digest}")
         if "scalars" in man:      # checkpoints written before this check have no scalars to compare
@@ -1056,7 +1067,7 @@ class Checkpointer:
         nb = loader.next_batch_id()
         if nb != man["next_batch"]:
             problems.append(f"next batch saved={man['next_batch']} restored={nb}")
-        frozen_now = fingerprints(restored, {f"model.{k}" for k in man["frozen"]})
+        frozen_now = fingerprints(restored, {f"model.{k}" for k in man["frozen"]}, fpv)
         for k, h in man["frozen"].items():
             if frozen_now.get(f"model.{k}") != h:
                 problems.append(f"frozen tensor {k} fingerprint differs")
@@ -1064,7 +1075,9 @@ class Checkpointer:
             raise RestoreCheckError(f"step {c['step']}: " + "; ".join(problems or ["check failed on another rank"]))
         checks_s = tc.s()
 
-        self._frozen_ref = dict(man["frozen"])
+        # the reference for the check at the next save, in the version that save computes (C1: an old manifest's values are version 1)
+        self._frozen_ref = dict(man["frozen"]) if fpv == FP_VERSION else \
+            {k[len("model."):]: v for k, v in fingerprints(restored, {f"model.{k}" for k in man["frozen"]}).items()}
         if skip:
             loader.add_skip(skip)
         return {"step": man["step"], "tokens": man["tokens"], "branch": c["branch"], "from_path": rel,
