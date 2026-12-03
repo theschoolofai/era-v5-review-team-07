@@ -3,7 +3,7 @@ Run: PYTHONPATH=. python -m pytest -q tests/gates/test_ckpt_review.py
 
 Device: one GPU if there is one (else CPU). A test that needs two GPUs (NCCL, one process per GPU) is skipped below 2.
 Stores: every Checkpointer test runs on the folder store and on S3 (moto server on localhost; skipped without moto).
-Tests marked xfail(strict=True) show a bug found in the review; each one turns into a normal pass when its fix lands."""
+Each finding of the review (C1..C7) has a test named after it that fails on the code before its fix."""
 import json
 import os
 import socket
@@ -195,21 +195,47 @@ def test_fingerprint_v2_closes_the_fp32_wraparound(pair):
     assert C.fingerprints({"w": a.to(DEV)}) != C.fingerprints({"w": b.to(DEV)})
 
 
-@pytest.mark.xfail(strict=True, reason="BUG C4: FP_CHUNK only chunks dim 0, so a wide row ([1, N] or an [E, d, f] "
-                                       "expert stack) is processed whole: ~16x the tensor size in temporaries")
 def test_fingerprint_memory_is_bounded_for_wide_rows(monkeypatch):
+    """C4: FP_CHUNK used to chunk dim 0 only, so a wide row ([1, N], an [E, d, f] expert stack) was one pass:
+    ~16x the tensor size in temporaries. Every index tensor must now be at most FP_CHUNK long."""
     seen = []
     real = torch.arange
 
-    def spy(n, *a, **k):
-        seen.append(n if isinstance(n, int) else 0)
-        return real(n, *a, **k)
+    def spy(*a, **k):
+        r = real(*a, **k)
+        seen.append(r.numel())
+        return r
     t = torch.randn(1, 1 << 20, device=DEV)
     monkeypatch.setattr(C, "FP_CHUNK", 1 << 16)
     monkeypatch.setattr(torch, "arange", spy)
     C.fingerprints({"w": t})
     monkeypatch.undo()
     assert max(seen) <= 1 << 16
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_fingerprint_block_shards_add_up_to_the_full_tensor(version, monkeypatch):
+    """The non-contiguous path (column and 2-D block shards, e.g. TP): the pieces' sums add up to the full tensor's,
+    also when a piece is split over several passes."""
+    monkeypatch.setattr(C, "FP_CHUNK", 8)
+    full = torch.randn(6, 10, 3, generator=torch.Generator().manual_seed(2)).to(DEV)
+    whole = C._fingerprint_piece(full, (0, 0, 0), tuple(full.shape), version)
+    acc = torch.zeros(2, dtype=torch.int64, device=DEV)
+    for r0, r1 in [(0, 4), (4, 6)]:
+        for c0, c1 in [(0, 3), (3, 7), (7, 10)]:
+            acc += C._fingerprint_piece(full[r0:r1, c0:c1], (r0, c0, 0), tuple(full.shape), version)
+    assert torch.equal(acc % C.FP_M, whole)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="measures GPU memory")
+def test_fingerprint_gpu_memory_for_a_wide_row():
+    """C4 measured: a [1, 16M] fp32 row (64 MB) took 1 GB of extra GPU memory before the fix."""
+    x = torch.randn(1, 1 << 24, device=DEV)
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    base = torch.cuda.max_memory_allocated()
+    C.fingerprints({"x": x})
+    assert torch.cuda.max_memory_allocated() - base < 300 * 2 ** 20
 
 
 # ----------------------------------------------------------------------------- store.py
@@ -336,15 +362,28 @@ def test_put_json_if_refuses_after_losing_the_lock(tmp_path, monkeypatch):
     assert not s.exists("k")
 
 
-@pytest.mark.xfail(strict=True, reason="BUG C3: LocalStore.sha256 ignores mode, so the SIGTERM path's 'head' verify "
-                                       "(ckpt.py:818) still re-reads every byte on a shared file system")
 def test_local_store_head_mode_does_not_reread(tmp_path, monkeypatch):
+    """C3: LocalStore.sha256 ignored mode, so the SIGTERM path's "head" verify re-read every byte."""
     s = LocalStore(str(tmp_path))
     (tmp_path / "src").write_bytes(b"x" * 1000)
-    s.put_file(str(tmp_path / "src"), "obj")
+    sha, _ = s.put_file(str(tmp_path / "src"), "d/obj")
+    full = s.sha256("d/obj", "full")
     import v5.ckpt.store as S
     monkeypatch.setattr(S, "_sha_file", lambda p: pytest.fail("head mode re-read the file"))
-    s.sha256("obj", "head")
+    assert s.sha256("d/obj", "head") == sha == full
+    assert [o["key"] for o in s.list("d") if not o["key"].split("/")[-1].startswith(".")] == ["d/obj"]
+
+
+def test_local_store_head_and_full_after_damage(tmp_path):
+    """head trusts the upload (as on S3); full sees damage; an object without a record falls back to full."""
+    s = LocalStore(str(tmp_path))
+    (tmp_path / "src").write_bytes(bytes(range(256)) * 4)
+    sha, _ = s.put_file(str(tmp_path / "src"), "obj")
+    s.corrupt_for_test("obj")
+    assert s.sha256("obj", "head") == sha and s.sha256("obj", "full") != sha
+    s.put_json("j.json", {"a": 1})
+    assert s.sha256("j.json", "head") == s.sha256("j.json", "full")
+    assert s.sha256("missing", "head") is None
 
 
 # ----------------------------------------------------------------------------- Checkpointer: save / restore / fencing
@@ -461,27 +500,52 @@ def test_probe_store_passes(remote):
     assert out["ok"], out
 
 
-@pytest.mark.xfail(strict=True, reason="BUG C7: `ckpt.py verify` on a run with no commits raises IndexError "
-                                       "(candidates(...)[0]) instead of a clear message and exit code 1")
-def test_cli_verify_on_empty_run(tmp_path, monkeypatch):
+def test_cli_verify_on_empty_run(tmp_path, monkeypatch, capsys):
+    """C7: `ckpt.py verify` on a run with no commits raised IndexError (candidates(...)[0])."""
     monkeypatch.setattr("sys.argv", ["ckpt", "verify", "--run", str(tmp_path / "none")])
     assert C.main() == 1
+    assert "no committed checkpoint" in capsys.readouterr().out
 
 
-@pytest.mark.xfail(strict=True, reason="BUG C6: run_retention(keep=0) keeps every commit: commits[-0:] is the whole list")
-def test_retention_keep_zero_keeps_only_latest(tmp_path):
+def test_cli_verify_missing_step_and_good_run(tmp_path, monkeypatch, capsys):
+    saved_run(tmp_path, str(tmp_path / "remote"))
+    monkeypatch.setattr("sys.argv", ["ckpt", "verify", "--run", str(tmp_path / "remote" / "r"), "--step", "3"])
+    assert C.main() == 1 and "at step 3" in capsys.readouterr().out
+    monkeypatch.setattr("sys.argv", ["ckpt", "verify", "--run", str(tmp_path / "remote" / "r")])
+    assert C.main() == 0 and json.loads(capsys.readouterr().out)["bad"] == []
+
+
+def test_export_on_empty_run_says_so(tmp_path):
+    pytest.importorskip("safetensors")
+    with pytest.raises(C.CheckpointError, match="no committed checkpoint"):
+        C.export_safetensors(str(tmp_path / "none"), make, probe, str(tmp_path / "out.safetensors"))
+
+
+@pytest.mark.parametrize("keep,deleted", [(0, 2), (1, 2), (2, 1), (3, 0), (10, 0)])
+def test_retention_keep(tmp_path, keep, deleted):
+    """C6: keep=0 kept every commit (commits[-0:] is the whole list). latest.json's target is always kept."""
     saved_run(tmp_path, str(tmp_path / "remote"), steps=(2, 4, 6))
-    out = C.run_retention(str(tmp_path / "remote" / "r"), keep=0)
-    assert len(out["deleted"]) == 2
+    out = C.run_retention(str(tmp_path / "remote" / "r"), keep=keep)
+    assert len(out["deleted"]) == deleted and any(p.startswith("main/step_00000006") for p in out["kept"])
 
 
-@pytest.mark.xfail(strict=True, reason="BUG C5: the free-space check uses last_rank_bytes, which is 0 until the first "
-                                       "upload ends, so the first save (and any save after a failed one) is never checked")
-def test_first_save_checks_free_space(tmp_path, monkeypatch):
+def _disk_free(monkeypatch, free):
     import collections
-    monkeypatch.setattr(C.shutil, "disk_usage", lambda p: collections.namedtuple("u", "total used free")(1, 1, 0))
+    monkeypatch.setattr(C.shutil, "disk_usage", lambda p: collections.namedtuple("u", "total used free")(1, 1, free))
+
+
+def test_first_save_checks_free_space(tmp_path, monkeypatch):
+    """C5: the check multiplied last_rank_bytes, 0 until the first upload ends, so the first save was never checked."""
+    _disk_free(monkeypatch, 0)
     m, o = make()
     assert checkpointer(tmp_path, str(tmp_path / "remote")).save(1, m, o, Loader(), probe) is False
+
+
+def test_first_save_with_room_goes_ahead(tmp_path, monkeypatch):
+    _disk_free(monkeypatch, 1 << 40)
+    m, o = make()
+    ck = checkpointer(tmp_path, str(tmp_path / "remote"))
+    assert ck.save(1, m, o, Loader(), probe) and ck.wait()
 
 
 # ----------------------------------------------------------------------------- a second process: world 2

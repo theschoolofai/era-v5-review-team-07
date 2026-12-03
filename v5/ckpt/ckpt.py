@@ -29,6 +29,7 @@ import argparse
 import base64
 import hashlib
 import json
+import math
 import os
 import pickle
 import platform
@@ -281,7 +282,7 @@ def shard_place(t: torch.Tensor):
 
 
 FP_M = 2 ** 31 - 1          # a prime; every sum below stays far inside int64, so the arithmetic is exact
-FP_CHUNK = 1 << 22          # elements per pass: bounds the extra GPU memory to about 200 MB
+FP_CHUNK = 1 << 22          # words per pass: a few int64 temporaries of this length, about 200 MB
 # Fingerprint version, recorded in the manifest ("fingerprint"); a manifest without it was written with version 1.
 #   1: 32-bit words. A word spans 2**32 > FP_M, so two words that differ by exactly FP_M sum the same: 1.0 and
 #      -0.99999994 (fp32) had equal fingerprints (review Team 7, C1).
@@ -299,27 +300,39 @@ def _fingerprint_piece(loc: torch.Tensor, off: tuple, shape: tuple, version: int
         t = t.to(torch.uint8)
     wb = min(t.element_size(), _WORD_BYTES[version])        # bytes per word: a value is element_size // wb words
     per = t.element_size() // wb
-    words = t.reshape(*t.shape, 1).view(_WORD[wb]).reshape(*t.shape, per) if t.dim() else \
-        t.reshape(1, 1).view(_WORD[wb]).reshape(per)
+    words = t.reshape(-1, 1).view(_WORD[wb]).reshape(-1, per)  # [elements of this piece, words per element]
     mask = (1 << (8 * wb)) - 1
     strides = [1] * len(shape)
     for d in range(len(shape) - 2, -1, -1):
         strides[d] = strides[d + 1] * shape[d + 1]
+    lstrides = [1] * t.dim()
+    for d in range(t.dim() - 2, -1, -1):
+        lstrides[d] = lstrides[d + 1] * t.shape[d + 1]
+    # one contiguous range of the full tensor (a plain tensor, a row shard): global index = base + local index
+    contiguous = tuple(t.shape[1:]) == tuple(shape[1:])
+    base = sum(o * st for o, st in zip(off, strides))
+    small = math.prod(shape) * per < FP_M                   # every global word index is below FP_M
     acc = torch.zeros(2, dtype=torch.int64, device=t.device)
-    rows = t.shape[0] if t.dim() else 1
-    per_row = max(1, words.numel() // max(rows, 1))
-    step = max(1, FP_CHUNK // per_row)
-    for r0 in range(0, rows, step):
-        w = (words[r0:r0 + step] if t.dim() else words).to(torch.int64) & mask
-        idx = torch.zeros(w.shape[:-1], dtype=torch.int64, device=t.device)
-        for d in range(t.dim()):                            # global element index, from the shard offset
-            ar = torch.arange(w.shape[d], dtype=torch.int64, device=t.device) + off[d] + (r0 if d == 0 else 0)
-            idx = idx + (ar * strides[d]).reshape([-1 if i == d else 1 for i in range(t.dim())])
-        gi = idx.unsqueeze(-1) * per + torch.arange(per, dtype=torch.int64, device=t.device)
-        w1 = gi % FP_M + 1
+    n = words.shape[0]
+    step = max(1, FP_CHUNK // per)                          # C4: chunk over elements, not rows (a [1, N] row is not one pass)
+    word_ix = torch.arange(per, dtype=torch.int64, device=t.device)
+    for a in range(0, n, step):
+        b = min(a + step, n)
+        j = torch.arange(a, b, dtype=torch.int64, device=t.device)
+        if contiguous:
+            g = j + base
+        else:                                               # any other shard: unravel the local index, add the offset
+            g = torch.zeros_like(j)
+            for d in range(t.dim()):
+                g += ((j // lstrides[d]) % t.shape[d] + off[d]) * strides[d]
+        w = words[a:b].to(torch.int64) & mask
+        if wb == 4:
+            w = w % FP_M                                    # a 32-bit word can reach FP_M; a 16-bit one never does
+        gi = g.unsqueeze(-1) * per + word_ix
+        w1 = gi + 1 if small else gi % FP_M + 1             # same value: every gi < FP_M when `small`
         w2 = (gi * 48271) % FP_M + 1
-        acc[0] += ((w % FP_M) * w1 % FP_M).sum() % FP_M
-        acc[1] += ((w % FP_M) * w2 % FP_M).sum() % FP_M
+        acc[0] += (w * w1 % FP_M).sum() % FP_M
+        acc[1] += (w * w2 % FP_M).sum() % FP_M
     return acc % FP_M
 
 
@@ -715,7 +728,9 @@ class Checkpointer:
         local_dir = os.path.join(self.local_run, self.step_rel(self.branch, step))
         os.makedirs(local_dir, exist_ok=True)
         free = shutil.disk_usage(local_dir).free
-        need = self.last_rank_bytes * int(os.environ.get("SLURM_NTASKS_PER_NODE", "1")) * self.nvme_headroom
+        # C5: before the first upload ends last_rank_bytes is 0; this rank's tensor bytes are the lower bound then
+        est = sum(local_part(v).numel() * v.element_size() for _, v in tensor_items(state))
+        need = max(self.last_rank_bytes, est) * int(os.environ.get("SLURM_NTASKS_PER_NODE", "1")) * self.nvme_headroom
         if not all_true(free >= need):
             if rank() == 0:
                 emit("checkpoint.failed", step=step, cause="nvme_full", free_bytes=free, need_bytes=need)
@@ -1110,7 +1125,7 @@ def run_retention(remote_run: str, keep: int = 3, protect_every: int = 0, dry_ru
                  or c["step"] in pins}
     if latest:
         protected.add(latest)
-    newest = {c["path"] for c in commits[-keep:]}
+    newest = {c["path"] for c in commits[-keep:]} if keep > 0 else set()     # C6: commits[-0:] is every commit
     committed = {c["path"] for c in commits}
     dirs = {}
     for o in st.list(""):
@@ -1154,7 +1169,10 @@ def export_safetensors(remote_run: str, model_factory, probe_fn, out_path: str, 
 
     root, run_id = remote_run.rstrip("/").rsplit("/", 1)
     ck = Checkpointer(run_id, local_root=tempfile.mkdtemp(), remote_root=root)
-    c = ck.candidates(step)[0]
+    cands = ck.candidates(step)
+    if not cands:                                                       # C7: was IndexError
+        raise CheckpointError(f"export: no committed checkpoint in {remote_run}" + (f" at step {step}" if step is not None else ""))
+    c = cands[0]
     man = ck.store.get_json(f"{c['path']}/{MANIFEST}")
     local_dir = os.path.join(ck.local_run, "export", c["path"])
     for n, s in man["files"].items():
@@ -1256,7 +1274,11 @@ def main():
         pins = ck.store.get_json("pins.json") if ck.store.exists("pins.json") else []
         ck.store.put_json("pins.json", sorted(set(pins) | {a.step}))
         return 0
-    c = ck.candidates(a.step)[0]
+    cands = ck.candidates(a.step)
+    if not cands:                                                       # C7: was IndexError
+        print(json.dumps({"step": a.step, "error": "no committed checkpoint" + (f" at step {a.step}" if a.step is not None else "")}))
+        return 1
+    c = cands[0]
     man = ck.store.get_json(f"{c['path']}/{MANIFEST}")
     bad = [n for n, s in man["files"].items() if ck.store.sha256(f"{c['path']}/{n}") != s["sha256"]]
     print(json.dumps({"step": c["step"], "path": c["path"], "files": len(man["files"]), "bad": bad}))

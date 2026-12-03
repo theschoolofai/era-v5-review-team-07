@@ -76,7 +76,15 @@ class LocalStore:
             fo.flush()
             os.fsync(fo.fileno())
         os.replace(tmp, dst)
+        with open(self._sum_path(key), "w") as f:            # the "head" checksum, like S3's object metadata (C3)
+            f.write(h.hexdigest())
         return h.hexdigest(), n
+
+    def _sum_path(self, key: str) -> str:
+        """Where put_file keeps the sha256 it computed: a hidden file next to the object (never in a listing filter
+        on step files, never downloaded: restore and export fetch only the names in MANIFEST.json)."""
+        d, b = os.path.split(self._p(key))
+        return os.path.join(d, f".{b}.sha256")
 
     def get_file(self, key: str, dst: str) -> tuple:
         os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
@@ -84,7 +92,14 @@ class LocalStore:
         return _sha_file(dst)
 
     def sha256(self, key: str, mode: str = "full") -> str:
-        return _sha_file(self._p(key))[0] if self.exists(key) else None
+        """full: re-read the file and hash it. head: the sha256 recorded by put_file (cheap; like S3Store, it trusts
+        the upload). An object written without put_file has no record and is hashed in full."""
+        if not self.exists(key):
+            return None
+        if mode == "head" and os.path.exists(self._sum_path(key)):
+            with open(self._sum_path(key)) as f:
+                return f.read().strip()
+        return _sha_file(self._p(key))[0]
 
     def exists(self, key: str) -> bool:
         return os.path.exists(self._p(key))
