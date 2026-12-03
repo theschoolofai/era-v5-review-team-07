@@ -890,7 +890,9 @@ class Checkpointer:
 
     def wait(self, timeout: float = None) -> bool:
         """Block until the background upload is done. Call before exiting, so the save is committed. timeout (CRITIQUE3-infra P0.4, the SIGTERM grace):
-        give up after `timeout` seconds and report False (event save.wait_timeout); every rank still calls all_true, so the ranks agree."""
+        give up after `timeout` seconds and report False (event save.wait_timeout); every rank still calls all_true, so the ranks agree.
+        Returns whether the MOST RECENT save committed (C11): an earlier save that failed was already reported by its own checkpoint.failed
+        event, and a fenced attempt stays fenced (self.fenced, any_fenced()) whatever later saves do."""
         if self._thread is not None:
             self._thread.join(timeout)
             if self._thread.is_alive():
@@ -969,6 +971,14 @@ class Checkpointer:
         # broadcast with the 600 s process-group timeout.
         tv = Timer()
         rg = self._restore_group(man)
+        try:
+            return self._restore_checked(c, man, rel, rg, t, tv, model, optim, loader, probe_fn, skip, allow_env_change)
+        finally:
+            if rg is not None:                                 # C10: one gloo group per candidate tried; free it (was leaked)
+                dist.destroy_process_group(rg)
+
+    def _restore_checked(self, c, man, rel, rg, t, tv, model, optim, loader, probe_fn, skip, allow_env_change) -> dict:
+        st = self.store
         names = sorted(man["files"])
         bad = _union_over_ranks([n for n in names[rank()::world()] if st.sha256(f"{rel}/{n}", self.verify_mode) != man["files"][n]["sha256"]], rg)
         if bad:
@@ -978,8 +988,20 @@ class Checkpointer:
         # 2. Environment.
         now = env_manifest(self.config_path, self.code_paths)
         diff = env_diff(man["env"], now, ENV_MUST_MATCH)
+        # C8: the probe loss is compared bit for bit per device class (CPU and each GPU model give other bits). A device
+        # class the checkpoint has no probe for cannot be compared at all, so it is an environment change like the others:
+        # stop unless --allow-env-change (was: the probe check was skipped silently). Collective, so every rank agrees.
+        dc = device_class(model)
+        if not all_true(dc in man["probe_loss"]):
+            diff["device_class"] = [sorted(man["probe_loss"]), dc]
         if diff and not allow_env_change:
             raise EnvMismatchError(f"environment differs from the checkpoint: {diff}")
+        # C9: decided before anything is downloaded or loaded (was: after the model and optimizer were overwritten, so a
+        # run whose every candidate failed this check was left holding the last rejected checkpoint)
+        resharded = man["world_size"] != world()
+        if resharded and not man.get("loader_global", False):
+            raise ReshardError(f"step {c['step']} was saved at world size {man['world_size']} by a data loader "
+                               f"with per-rank positions; it can only resume at that world size, not {world()}")
 
         # 3. Download to this node's disk (one copy per node), checking each copy's checksum.
         td = Timer()
@@ -1036,10 +1058,6 @@ class Checkpointer:
         set_model_state_dict(model, lt["model"], options=StateDictOptions(strict=True))
         zero_view = self.view is not None and getattr(self.view, "zero", False)   # X38: ZeRO-1 state lives on its owner; the UNION key check above proved completeness
         set_optimizer_state_dict(model, optim, lt["optim"], options=StateDictOptions(strict=not absent and not zero_view))
-        resharded = man["world_size"] != world()
-        if resharded and not man.get("loader_global", False):
-            raise ReshardError(f"step {c['step']} was saved at world size {man['world_size']} by a data loader "
-                               f"with per-rank positions; it can only resume at that world size, not {world()}")
         extra_rank = 0 if resharded else rank()  # loader_global: every rank saved the same data position
         with open(os.path.join(local_dir, f"extra_rank{extra_rank}.json")) as f:
             extra = json.load(f)
@@ -1067,9 +1085,10 @@ class Checkpointer:
                 if man["scalars"].get(k, "<missing>") != now.get(k, "<missing>"):
                     problems.append(f"scalar {k} saved={man['scalars'].get(k, '<missing>')} "
                                     f"restored={now.get(k, '<missing>')}")
-        dc = device_class(model)
         probe_now = float_bits(probe_fn(model))
         probe_saved = man["probe_loss"].get(dc)
+        if probe_saved is None and rank() == 0:                # only reached with allow_env_change (C8): say so
+            emit("restore.probe_not_compared", step=c["step"], device_class=dc, saved_for=sorted(man["probe_loss"]))
         # the lead 30 Nov Q2: the probe is the ORDER-SENSITIVE check. Same layout: bit for bit. Layout changed (world size or EP layout; manifests without a layout
         # record count only the world size): the expert sums run in another order, so the probe loss may differ in its last bits; it must agree within
         # PROBE_RESHARD_REL_TOL and both values and bits are logged. The tensors themselves are still checked exactly above (state_digest: a bit-level

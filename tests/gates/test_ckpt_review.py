@@ -550,7 +550,7 @@ def test_first_save_with_room_goes_ahead(tmp_path, monkeypatch):
 
 # ----------------------------------------------------------------------------- a second process: world 2
 
-def _w2(r, root, remote, port, backend):
+def _w2(r, root, remote, port, backend, per_rank_loader=False):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     import torch.distributed as dist
     from torch.distributed.device_mesh import init_device_mesh
@@ -566,10 +566,25 @@ def _w2(r, root, remote, port, backend):
         full = torch.randn(*shape, generator=torch.Generator().manual_seed(0)).to(dev)
         assert CK.fingerprints({"w": distribute_tensor(full, mesh, [Shard(0)])}) == CK.fingerprints({"w": full})
     m, o = make(dev=dev)
-    L = Loader(3)
+    L = Loader(3 + r if per_rank_loader else 3)                                # per-rank data positions: loader_global False
     ck = CK.Checkpointer("w2", os.path.join(root, f"loc{r}"), remote)
     train(m, o, L, 1)
     assert ck.save(1, m, o, L, probe) and ck.wait()
+    train(m, o, L, 1)
+    assert ck.save(2, m, o, L, probe) and ck.wait()
+    if not per_rank_loader:
+        # C10 at world 2: the newest checkpoint is damaged, so restore tries two candidates; neither may leak its gloo group
+        dist.barrier()
+        if r == 0:
+            st = CK.open_store(remote.rstrip("/") + "/w2")
+            rel = st.get_json("latest.json")["path"]
+            st.corrupt_for_test(next(o["key"] for o in st.list(rel) if o["key"].split("/")[-1].startswith("__0_")))
+        dist.barrier()
+        groups = len(dist.distributed_c10d._world.pg_map)
+        # one local root for both ranks: they are one node, and restore downloads one copy per node, split by local rank
+        info = CK.Checkpointer("w2", os.path.join(root, "res"), remote).restore(*make(5, dev=dev), Loader(), probe)
+        assert info["step"] == 1 and not info["resharded"]
+        assert len(dist.distributed_c10d._world.pg_map) == groups, "restore leaked a process group"
     dist.destroy_process_group()
 
 
@@ -577,7 +592,8 @@ def _world2_then_world1(tmp_path, remote, backend):
     mp.spawn(_w2, args=(str(tmp_path), remote, _free_port(), backend), nprocs=2)
     L = Loader()
     info = C.Checkpointer("w2", str(tmp_path / "l1"), remote).restore(*make(7), L, probe)
-    assert info["resharded"] and info["saved_world"] == 2 and info["world"] == 1 and L.n == 4
+    # the newest (step 2) was damaged inside the world-2 run, so world 1 falls back to step 1 too
+    assert info["step"] == 1 and info["resharded"] and info["saved_world"] == 2 and info["world"] == 1 and L.n == 4
 
 
 def test_world2_gloo_save_restores_at_world1(tmp_path, remote):
@@ -587,3 +603,72 @@ def test_world2_gloo_save_restores_at_world1(tmp_path, remote):
 @need_2_gpus
 def test_world2_nccl_save_restores_at_world1(tmp_path, remote):
     _world2_then_world1(tmp_path, remote, "nccl")
+
+
+def test_world2_per_rank_loader_refuses_world1_without_touching_the_model(tmp_path):
+    """C9: the ReshardError came after the model and optimizer were loaded, so when every candidate failed it the
+    model was left holding the last rejected checkpoint. Now nothing is loaded."""
+    remote = str(tmp_path / "remote")
+    mp.spawn(_w2, args=(str(tmp_path), remote, _free_port(), "gloo", True), nprocs=2)
+    m, o = make(7)
+    before = {k: v.clone() for k, v in m.state_dict().items()}
+    with pytest.raises(C.CheckpointError, match="no usable checkpoint"):
+        C.Checkpointer("w2", str(tmp_path / "l1"), remote).restore(m, o, Loader(), probe)
+    assert all(torch.equal(before[k], v) for k, v in m.state_dict().items())
+    assert not o.state                                                         # optimizer untouched too
+
+
+# ----------------------------------------------------------------------------- C8, C10, C11 (one process)
+
+def test_probe_on_another_device_class_is_an_env_change(tmp_path, monkeypatch):
+    """C8: a device class the checkpoint has no probe loss for (another GPU model, CPU vs GPU) was skipped silently."""
+    remote = str(tmp_path / "remote")
+    saved_run(tmp_path, remote)
+    monkeypatch.setattr(C, "device_class", lambda model=None: "cuda:Some Other GPU")
+    with pytest.raises(C.EnvMismatchError, match="device_class"):
+        checkpointer(tmp_path, remote).restore(*make(1), Loader(), probe)
+    n0 = len(conftest.EVENTS)
+    info = checkpointer(tmp_path, remote, "l2").restore(*make(1), Loader(), probe, allow_env_change=True)
+    assert info["step"] == 4 and "device_class" in info["env_override"] and not info["probe_recorded"]
+    assert any(e == "restore.probe_not_compared" for e, _ in conftest.EVENTS[n0:])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_cpu_checkpoint_into_a_gpu_model_needs_allow_env_change(tmp_path):
+    """C8 for real: saved on CPU, restored on the GPU."""
+    remote = str(tmp_path / "remote")
+    m, o = make(dev=torch.device("cpu"))
+    ck = checkpointer(tmp_path, remote, "l0")
+    assert ck.save(1, m, o, Loader(), probe) and ck.wait()
+    with pytest.raises(C.EnvMismatchError, match="device_class"):
+        checkpointer(tmp_path, remote).restore(*make(1), Loader(), probe)
+    assert checkpointer(tmp_path, remote, "l2").restore(*make(1), Loader(), probe, allow_env_change=True)["step"] == 1
+
+
+def test_restore_frees_its_group_for_every_candidate(tmp_path, monkeypatch):
+    """C10: _restore_group made a new gloo group per candidate tried and never destroyed it (one process: faked)."""
+    remote = str(tmp_path / "remote")
+    saved_run(tmp_path, remote)
+    s = open_store(remote + "/r")
+    rel = s.get_json("latest.json")["path"]
+    s.corrupt_for_test(next(o["key"] for o in s.list(rel) if o["key"].split("/")[-1].startswith("__0_")))
+    made, freed = [], []
+    monkeypatch.setattr(C.Checkpointer, "_restore_group", lambda self, man: made.append(object()) or made[-1])
+    monkeypatch.setattr(C.dist, "destroy_process_group", lambda g=None: freed.append(g))
+    assert checkpointer(tmp_path, remote).restore(*make(1), Loader(), probe)["step"] == 2
+    assert len(made) == 2 and freed == made
+
+
+def test_wait_reports_the_most_recent_save(tmp_path, monkeypatch):
+    """C11 (documented, not changed): wait() says whether the LATEST save committed; an earlier failure is in its
+    checkpoint.failed event."""
+    remote = str(tmp_path / "remote")
+    m, o = make()
+    ck = checkpointer(tmp_path, remote)
+    real = ck.store.put_file
+    monkeypatch.setattr(ck.store, "put_file", lambda *a: (_ for _ in ()).throw(OSError("disk gone")))
+    n0 = len(conftest.EVENTS)
+    assert ck.save(1, m, o, Loader(), probe) and ck.wait() is False
+    assert any(e == "checkpoint.failed" and kw.get("cause") == "OSError" for e, kw in conftest.EVENTS[n0:])
+    monkeypatch.setattr(ck.store, "put_file", real)
+    assert ck.save(2, m, o, Loader(), probe) and ck.wait() is True
