@@ -29,7 +29,6 @@ import argparse
 import base64
 import hashlib
 import json
-import math
 import os
 import pickle
 import platform
@@ -311,29 +310,39 @@ def _fingerprint_piece(loc: torch.Tensor, off: tuple, shape: tuple, version: int
     # one contiguous range of the full tensor (a plain tensor, a row shard): global index = base + local index
     contiguous = tuple(t.shape[1:]) == tuple(shape[1:])
     base = sum(o * st for o, st in zip(off, strides))
-    small = math.prod(shape) * per < FP_M                   # every global word index is below FP_M
-    acc = torch.zeros(2, dtype=torch.int64, device=t.device)
+    # Speed (review Team 7): the two sums are only ever used mod FP_M, and mod FP_M
+    #   sum1 = S w * (gi % FP_M + 1)            == B + A
+    #   sum2 = S w * ((gi * 48271) % FP_M + 1)  == 48271 * B + A,     A = S w,  B = S w * gi,
+    # so only A and B are summed, with the modulo taken once per pass instead of per word. Same values as before.
+    # For a contiguous piece gi = G0 + k (k: the word's place in this pass), so B = G0 * A + S w * k: with 16-bit
+    # words (version 2) w * k < 2**16 * 2**23 and a pass of 2**22 words sums below 2**61, exact in int64.
+    A = torch.zeros((), dtype=torch.int64, device=t.device)   # kept on the device: no sync per pass
+    B = torch.zeros((), dtype=torch.int64, device=t.device)
     n = words.shape[0]
     step = max(1, FP_CHUNK // per)                          # C4: chunk over elements, not rows (a [1, N] row is not one pass)
-    word_ix = torch.arange(per, dtype=torch.int64, device=t.device)
+    k_all = None
     for a in range(0, n, step):
         b = min(a + step, n)
-        j = torch.arange(a, b, dtype=torch.int64, device=t.device)
+        w = words[a:b].reshape(-1).to(torch.int64) & mask
+        if wb == 4:
+            w = w % FP_M                                    # a 32-bit word can reach FP_M; a 16-bit one never does
+        sw = w.sum() % FP_M
+        A = (A + sw) % FP_M
         if contiguous:
-            g = j + base
+            if k_all is None or k_all.numel() < w.numel():
+                k_all = torch.arange(w.numel(), dtype=torch.int64, device=t.device)
+            k = k_all[:w.numel()]
+            g0 = (base + a) * per
+            wk = w * k if wb < 4 else (w * k) % FP_M        # 32-bit words: w * k reaches 2**53, reduce before the sum
+            B = (B + sw * (g0 % FP_M) + wk.sum() % FP_M) % FP_M      # each term < 2**62: exact
         else:                                               # any other shard: unravel the local index, add the offset
+            j = torch.arange(a, b, dtype=torch.int64, device=t.device)
             g = torch.zeros_like(j)
             for d in range(t.dim()):
                 g += ((j // lstrides[d]) % t.shape[d] + off[d]) * strides[d]
-        w = words[a:b].to(torch.int64) & mask
-        if wb == 4:
-            w = w % FP_M                                    # a 32-bit word can reach FP_M; a 16-bit one never does
-        gi = g.unsqueeze(-1) * per + word_ix
-        w1 = gi + 1 if small else gi % FP_M + 1             # same value: every gi < FP_M when `small`
-        w2 = (gi * 48271) % FP_M + 1
-        acc[0] += (w * w1 % FP_M).sum() % FP_M
-        acc[1] += (w * w2 % FP_M).sum() % FP_M
-    return acc % FP_M
+            gi = (g.unsqueeze(-1) * per + torch.arange(per, dtype=torch.int64, device=t.device)).reshape(-1)
+            B = (B + (w * (gi % FP_M) % FP_M).sum()) % FP_M
+    return torch.stack([(B + A) % FP_M, (48271 * B + A) % FP_M])
 
 
 def fingerprints(sd, keys=None, version: int = None) -> dict:
