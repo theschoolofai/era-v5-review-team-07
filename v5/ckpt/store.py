@@ -32,7 +32,9 @@ import hashlib
 import json
 import os
 import shutil
+import socket
 import time
+import uuid
 
 
 class Conflict(Exception):
@@ -74,7 +76,15 @@ class LocalStore:
             fo.flush()
             os.fsync(fo.fileno())
         os.replace(tmp, dst)
+        with open(self._sum_path(key), "w") as f:            # the "head" checksum, like S3's object metadata (C3)
+            f.write(h.hexdigest())
         return h.hexdigest(), n
+
+    def _sum_path(self, key: str) -> str:
+        """Where put_file keeps the sha256 it computed: a hidden file next to the object (never in a listing filter
+        on step files, never downloaded: restore and export fetch only the names in MANIFEST.json)."""
+        d, b = os.path.split(self._p(key))
+        return os.path.join(d, f".{b}.sha256")
 
     def get_file(self, key: str, dst: str) -> tuple:
         os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
@@ -82,7 +92,14 @@ class LocalStore:
         return _sha_file(dst)
 
     def sha256(self, key: str, mode: str = "full") -> str:
-        return _sha_file(self._p(key))[0] if self.exists(key) else None
+        """full: re-read the file and hash it. head: the sha256 recorded by put_file (cheap; like S3Store, it trusts
+        the upload). An object written without put_file has no record and is hashed in full."""
+        if not self.exists(key):
+            return None
+        if mode == "head" and os.path.exists(self._sum_path(key)):
+            with open(self._sum_path(key)) as f:
+                return f.read().strip()
+        return _sha_file(self._p(key))[0]
 
     def exists(self, key: str) -> bool:
         return os.path.exists(self._p(key))
@@ -91,32 +108,78 @@ class LocalStore:
         with open(self._p(key)) as f:
             return json.load(f)
 
+    @staticmethod
+    def _read(path: str):
+        try:
+            with open(path) as f:
+                return f.read()
+        except FileNotFoundError:
+            return None
+
+    @staticmethod
+    def _owner_dead(token: str, age: float, stale_s: float) -> bool:
+        """Is the writer that holds a lock gone? Same host: only if its process no longer exists (a live writer that
+        is merely slow, e.g. a GC pause or an NFS stall, keeps its lock). Another host: we cannot see its processes,
+        so a lock older than stale_s counts as dead (ponytail: time-based across hosts; a heartbeat would close it)."""
+        host, _, pid = (token or "").partition(":")
+        if host == socket.gethostname() and pid.split(":")[0].isdigit():
+            try:
+                os.kill(int(pid.split(":")[0]), 0)
+                return False
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                return False
+        return age > stale_s
+
     @contextlib.contextmanager
     def _lock(self, key: str, stale_s: float = 30.0):
         """One writer at a time for `key`, also across containers on a shared folder: creating a file with
-        O_EXCL is atomic. A lock older than stale_s belongs to a dead writer and is broken."""
+        O_EXCL is atomic. The lock file holds its owner's token (host:pid:random). A lock whose owner is dead is
+        broken (_owner_dead). Yields held(): True while the lock is still ours; release removes only our own lock.
+        Review Team 7, C2: the lock was broken after 30 s even while its writer was alive, and that writer's release
+        then deleted the next writer's lock."""
         lk = self._p(key) + ".lock"
         os.makedirs(os.path.dirname(lk), exist_ok=True)
+        token = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex}"
         t0 = time.time()
         while True:
             try:
-                os.close(os.open(lk, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                fd = os.open(lk, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                with os.fdopen(fd, "w") as f:
+                    f.write(token)
+                    f.flush()
+                    os.fsync(f.fileno())
                 break
             except FileExistsError:
                 try:
-                    if time.time() - os.path.getmtime(lk) > stale_s:
-                        os.unlink(lk)
-                        continue
+                    age = time.time() - os.path.getmtime(lk)
                 except FileNotFoundError:
                     continue
+                old = self._read(lk)
+                # an owner writes its token right after the create; an empty file younger than 1 s is still being written
+                if (old or age > 1.0) and self._owner_dead(old, age, stale_s):
+                    # break by rename: of two breakers only one moves it; then make sure we moved the dead owner's
+                    # lock, not a fresh one taken in between (put that one back: link fails if a newer one exists)
+                    moved = f"{lk}.broken.{uuid.uuid4().hex}"
+                    try:
+                        os.rename(lk, moved)
+                    except FileNotFoundError:
+                        continue
+                    if self._read(moved) != old:
+                        with contextlib.suppress(FileExistsError):
+                            os.link(moved, lk)
+                    os.unlink(moved)
+                    continue
                 if time.time() - t0 > 2 * stale_s:
-                    raise TimeoutError(f"lock {lk} still held after {2 * stale_s:.0f} s")
+                    raise TimeoutError(f"lock {lk} still held after {2 * stale_s:.0f} s by {old!r}")
                 time.sleep(0.01)
         try:
-            yield
+            yield lambda: self._read(lk) == token
         finally:
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(lk)
+            if self._read(lk) == token:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(lk)
 
     def get_json_ver(self, key: str) -> tuple:
         """(object, version), or (None, None) if it does not exist. The version is the file's sha256."""
@@ -129,10 +192,12 @@ class LocalStore:
     def put_json_if(self, key: str, obj, ver) -> str:
         """Write only if `key` is still at version `ver` (None: only if it does not exist). Returns the new
         version; raises Conflict if someone else wrote it first."""
-        with self._lock(key):
+        with self._lock(key) as held:
             now = self.get_json_ver(key)[1]
             if now != ver:
                 raise Conflict(f"{key}: expected version {ver}, found {now}")
+            if not held():                       # our lock was broken (we looked dead): another writer may be in here
+                raise Conflict(f"{key}: lost the lock before writing")
             self.put_json(key, obj)
             return self.get_json_ver(key)[1]
 

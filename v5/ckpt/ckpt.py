@@ -281,41 +281,71 @@ def shard_place(t: torch.Tensor):
 
 
 FP_M = 2 ** 31 - 1          # a prime; every sum below stays far inside int64, so the arithmetic is exact
-FP_CHUNK = 1 << 22          # elements per pass: bounds the extra GPU memory to about 200 MB
-_WORD = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int32}
+FP_CHUNK = 1 << 22          # words per pass: a few int64 temporaries of this length, about 200 MB
+# Fingerprint version, recorded in the manifest ("fingerprint"); a manifest without it was written with version 1.
+#   1: 32-bit words. A word spans 2**32 > FP_M, so two words that differ by exactly FP_M sum the same: 1.0 and
+#      -0.99999994 (fp32) had equal fingerprints (review Team 7, C1).
+#   2: 16-bit words. Every word is < 2**16 < FP_M, so a change of any single word always changes both sums.
+FP_VERSION = 2
+_WORD_BYTES = {1: 4, 2: 2}
+_WORD = {1: torch.uint8, 2: torch.int16, 4: torch.int32}     # word size in bytes -> the dtype to view the bits as
 
 
-def _fingerprint_piece(loc: torch.Tensor, off: tuple, shape: tuple) -> torch.Tensor:
+def _fingerprint_piece(loc: torch.Tensor, off: tuple, shape: tuple, version: int = None) -> torch.Tensor:
     """Two sums over the raw bits of this piece, each word weighted by its position in the FULL tensor."""
+    version = version or FP_VERSION
     t = loc.detach().contiguous()
     if t.dtype == torch.bool:
         t = t.to(torch.uint8)
-    per = max(1, t.element_size() // 4)                     # 64-bit values are two 32-bit words
-    words = t.reshape(*t.shape, 1).view(_WORD[t.element_size()]).reshape(*t.shape, per) if t.dim() else \
-        t.reshape(1, 1).view(_WORD[t.element_size()]).reshape(per)
-    mask = (1 << (8 * min(t.element_size(), 4))) - 1
+    wb = min(t.element_size(), _WORD_BYTES[version])        # bytes per word: a value is element_size // wb words
+    per = t.element_size() // wb
+    words = t.reshape(-1, 1).view(_WORD[wb]).reshape(-1, per)  # [elements of this piece, words per element]
+    mask = (1 << (8 * wb)) - 1
     strides = [1] * len(shape)
     for d in range(len(shape) - 2, -1, -1):
         strides[d] = strides[d + 1] * shape[d + 1]
-    acc = torch.zeros(2, dtype=torch.int64, device=t.device)
-    rows = t.shape[0] if t.dim() else 1
-    per_row = max(1, words.numel() // max(rows, 1))
-    step = max(1, FP_CHUNK // per_row)
-    for r0 in range(0, rows, step):
-        w = (words[r0:r0 + step] if t.dim() else words).to(torch.int64) & mask
-        idx = torch.zeros(w.shape[:-1], dtype=torch.int64, device=t.device)
-        for d in range(t.dim()):                            # global element index, from the shard offset
-            ar = torch.arange(w.shape[d], dtype=torch.int64, device=t.device) + off[d] + (r0 if d == 0 else 0)
-            idx = idx + (ar * strides[d]).reshape([-1 if i == d else 1 for i in range(t.dim())])
-        gi = idx.unsqueeze(-1) * per + torch.arange(per, dtype=torch.int64, device=t.device)
-        w1 = gi % FP_M + 1
-        w2 = (gi * 48271) % FP_M + 1
-        acc[0] += ((w % FP_M) * w1 % FP_M).sum() % FP_M
-        acc[1] += ((w % FP_M) * w2 % FP_M).sum() % FP_M
-    return acc % FP_M
+    lstrides = [1] * t.dim()
+    for d in range(t.dim() - 2, -1, -1):
+        lstrides[d] = lstrides[d + 1] * t.shape[d + 1]
+    # one contiguous range of the full tensor (a plain tensor, a row shard): global index = base + local index
+    contiguous = tuple(t.shape[1:]) == tuple(shape[1:])
+    base = sum(o * st for o, st in zip(off, strides))
+    # Speed (review Team 7): the two sums are only ever used mod FP_M, and mod FP_M
+    #   sum1 = S w * (gi % FP_M + 1)            == B + A
+    #   sum2 = S w * ((gi * 48271) % FP_M + 1)  == 48271 * B + A,     A = S w,  B = S w * gi,
+    # so only A and B are summed, with the modulo taken once per pass instead of per word. Same values as before.
+    # For a contiguous piece gi = G0 + k (k: the word's place in this pass), so B = G0 * A + S w * k: with 16-bit
+    # words (version 2) w * k < 2**16 * 2**23 and a pass of 2**22 words sums below 2**61, exact in int64.
+    A = torch.zeros((), dtype=torch.int64, device=t.device)   # kept on the device: no sync per pass
+    B = torch.zeros((), dtype=torch.int64, device=t.device)
+    n = words.shape[0]
+    step = max(1, FP_CHUNK // per)                          # C4: chunk over elements, not rows (a [1, N] row is not one pass)
+    k_all = None
+    for a in range(0, n, step):
+        b = min(a + step, n)
+        w = words[a:b].reshape(-1).to(torch.int64) & mask
+        if wb == 4:
+            w = w % FP_M                                    # a 32-bit word can reach FP_M; a 16-bit one never does
+        sw = w.sum() % FP_M
+        A = (A + sw) % FP_M
+        if contiguous:
+            if k_all is None or k_all.numel() < w.numel():
+                k_all = torch.arange(w.numel(), dtype=torch.int64, device=t.device)
+            k = k_all[:w.numel()]
+            g0 = (base + a) * per
+            wk = w * k if wb < 4 else (w * k) % FP_M        # 32-bit words: w * k reaches 2**53, reduce before the sum
+            B = (B + sw * (g0 % FP_M) + wk.sum() % FP_M) % FP_M      # each term < 2**62: exact
+        else:                                               # any other shard: unravel the local index, add the offset
+            j = torch.arange(a, b, dtype=torch.int64, device=t.device)
+            g = torch.zeros_like(j)
+            for d in range(t.dim()):
+                g += ((j // lstrides[d]) % t.shape[d] + off[d]) * strides[d]
+            gi = (g.unsqueeze(-1) * per + torch.arange(per, dtype=torch.int64, device=t.device)).reshape(-1)
+            B = (B + (w * (gi % FP_M) % FP_M).sum()) % FP_M
+    return torch.stack([(B + A) % FP_M, (48271 * B + A) % FP_M])
 
 
-def fingerprints(sd, keys=None) -> dict:
+def fingerprints(sd, keys=None, version: int = None) -> dict:
     """{key: "h1-h2"} for the LOGICAL tensors, the same at any world size or sharding (ADR 0001 §8).
 
     In simple words: every rank adds up its own piece, weighting each number by its place in the full tensor,
@@ -336,17 +366,18 @@ def fingerprints(sd, keys=None) -> dict:
         if not hasattr(t, "placements"):
             add = rank() == u[k][2]                      # a plain tensor counts once: the lowest rank holding it (DDP: rank 0, as before)
         if add and loc.numel():
-            out[i] = _fingerprint_piece(loc, off, tuple(t.shape)).to(dev)
+            out[i] = _fingerprint_piece(loc, off, tuple(t.shape), version).to(dev)
     if dist.is_initialized():
         coll.all_reduce(out, op=dist.ReduceOp.SUM)
     out = (out % FP_M).tolist()
     return {k: f"{a:08x}-{b:08x}" for k, (a, b) in zip(names, out)}
 
 
-def state_digest(sd) -> str:
-    """One hash over every tensor's name, dtype, shape and fingerprint. Equal digest = identical state."""
+def state_digest(sd, version: int = None) -> str:
+    """One hash over every tensor's name, dtype, shape and fingerprint. Equal digest = identical state.
+    version: the fingerprint version (FP_VERSION for a save; the manifest's "fingerprint", default 1, for a restore)."""
     h = hashlib.sha256()
-    fp = fingerprints(sd)
+    fp = fingerprints(sd, version=version)
     for k, (shape, dt, _) in sorted(union_spec(sd).items()):     # X38: the union over ranks (same string as before for replicated keys)
         h.update(f"{k}|{dt}|{tuple(shape)}|{fp[k]};".encode())
     return h.hexdigest()
@@ -706,7 +737,9 @@ class Checkpointer:
         local_dir = os.path.join(self.local_run, self.step_rel(self.branch, step))
         os.makedirs(local_dir, exist_ok=True)
         free = shutil.disk_usage(local_dir).free
-        need = self.last_rank_bytes * int(os.environ.get("SLURM_NTASKS_PER_NODE", "1")) * self.nvme_headroom
+        # C5: before the first upload ends last_rank_bytes is 0; this rank's tensor bytes are the lower bound then
+        est = sum(local_part(v).numel() * v.element_size() for _, v in tensor_items(state))
+        need = max(self.last_rank_bytes, est) * int(os.environ.get("SLURM_NTASKS_PER_NODE", "1")) * self.nvme_headroom
         if not all_true(free >= need):
             if rank() == 0:
                 emit("checkpoint.failed", step=step, cause="nvme_full", free_bytes=free, need_bytes=need)
@@ -743,6 +776,7 @@ class Checkpointer:
                 "env": env_manifest(self.config_path, self.code_paths),
                 "keys": ukeys,
                 "state_digest": digest,
+                "fingerprint": FP_VERSION,     # how state_digest and "frozen" were computed (review Team 7, C1)
                 "scalars": scalar_state(state),
                 "optim_state_absent": uabsent,
                 "frozen": {k[len("model."):]: v for k, v in frozen.items()},
@@ -856,7 +890,9 @@ class Checkpointer:
 
     def wait(self, timeout: float = None) -> bool:
         """Block until the background upload is done. Call before exiting, so the save is committed. timeout (CRITIQUE3-infra P0.4, the SIGTERM grace):
-        give up after `timeout` seconds and report False (event save.wait_timeout); every rank still calls all_true, so the ranks agree."""
+        give up after `timeout` seconds and report False (event save.wait_timeout); every rank still calls all_true, so the ranks agree.
+        Returns whether the MOST RECENT save committed (C11): an earlier save that failed was already reported by its own checkpoint.failed
+        event, and a fenced attempt stays fenced (self.fenced, any_fenced()) whatever later saves do."""
         if self._thread is not None:
             self._thread.join(timeout)
             if self._thread.is_alive():
@@ -935,6 +971,14 @@ class Checkpointer:
         # broadcast with the 600 s process-group timeout.
         tv = Timer()
         rg = self._restore_group(man)
+        try:
+            return self._restore_checked(c, man, rel, rg, t, tv, model, optim, loader, probe_fn, skip, allow_env_change)
+        finally:
+            if rg is not None:                                 # C10: one gloo group per candidate tried; free it (was leaked)
+                dist.destroy_process_group(rg)
+
+    def _restore_checked(self, c, man, rel, rg, t, tv, model, optim, loader, probe_fn, skip, allow_env_change) -> dict:
+        st = self.store
         names = sorted(man["files"])
         bad = _union_over_ranks([n for n in names[rank()::world()] if st.sha256(f"{rel}/{n}", self.verify_mode) != man["files"][n]["sha256"]], rg)
         if bad:
@@ -944,8 +988,20 @@ class Checkpointer:
         # 2. Environment.
         now = env_manifest(self.config_path, self.code_paths)
         diff = env_diff(man["env"], now, ENV_MUST_MATCH)
+        # C8: the probe loss is compared bit for bit per device class (CPU and each GPU model give other bits). A device
+        # class the checkpoint has no probe for cannot be compared at all, so it is an environment change like the others:
+        # stop unless --allow-env-change (was: the probe check was skipped silently). Collective, so every rank agrees.
+        dc = device_class(model)
+        if not all_true(dc in man["probe_loss"]):
+            diff["device_class"] = [sorted(man["probe_loss"]), dc]
         if diff and not allow_env_change:
             raise EnvMismatchError(f"environment differs from the checkpoint: {diff}")
+        # C9: decided before anything is downloaded or loaded (was: after the model and optimizer were overwritten, so a
+        # run whose every candidate failed this check was left holding the last rejected checkpoint)
+        resharded = man["world_size"] != world()
+        if resharded and not man.get("loader_global", False):
+            raise ReshardError(f"step {c['step']} was saved at world size {man['world_size']} by a data loader "
+                               f"with per-rank positions; it can only resume at that world size, not {world()}")
 
         # 3. Download to this node's disk (one copy per node), checking each copy's checksum.
         td = Timer()
@@ -1002,10 +1058,6 @@ class Checkpointer:
         set_model_state_dict(model, lt["model"], options=StateDictOptions(strict=True))
         zero_view = self.view is not None and getattr(self.view, "zero", False)   # X38: ZeRO-1 state lives on its owner; the UNION key check above proved completeness
         set_optimizer_state_dict(model, optim, lt["optim"], options=StateDictOptions(strict=not absent and not zero_view))
-        resharded = man["world_size"] != world()
-        if resharded and not man.get("loader_global", False):
-            raise ReshardError(f"step {c['step']} was saved at world size {man['world_size']} by a data loader "
-                               f"with per-rank positions; it can only resume at that world size, not {world()}")
         extra_rank = 0 if resharded else rank()  # loader_global: every rank saved the same data position
         with open(os.path.join(local_dir, f"extra_rank{extra_rank}.json")) as f:
             extra = json.load(f)
@@ -1023,7 +1075,8 @@ class Checkpointer:
         if self.view is not None:
             restored = self.view.to_logical(restored)
         problems = []
-        digest = state_digest(restored)
+        fpv = man.get("fingerprint", 1)                  # manifests before C1 have no field: version 1
+        digest = state_digest(restored, fpv)
         if digest != man["state_digest"]:
             problems.append(f"state digest saved={man['state_digest']} restored={digest}")
         if "scalars" in man:      # checkpoints written before this check have no scalars to compare
@@ -1032,9 +1085,10 @@ class Checkpointer:
                 if man["scalars"].get(k, "<missing>") != now.get(k, "<missing>"):
                     problems.append(f"scalar {k} saved={man['scalars'].get(k, '<missing>')} "
                                     f"restored={now.get(k, '<missing>')}")
-        dc = device_class(model)
         probe_now = float_bits(probe_fn(model))
         probe_saved = man["probe_loss"].get(dc)
+        if probe_saved is None and rank() == 0:                # only reached with allow_env_change (C8): say so
+            emit("restore.probe_not_compared", step=c["step"], device_class=dc, saved_for=sorted(man["probe_loss"]))
         # the lead 30 Nov Q2: the probe is the ORDER-SENSITIVE check. Same layout: bit for bit. Layout changed (world size or EP layout; manifests without a layout
         # record count only the world size): the expert sums run in another order, so the probe loss may differ in its last bits; it must agree within
         # PROBE_RESHARD_REL_TOL and both values and bits are logged. The tensors themselves are still checked exactly above (state_digest: a bit-level
@@ -1056,7 +1110,7 @@ class Checkpointer:
         nb = loader.next_batch_id()
         if nb != man["next_batch"]:
             problems.append(f"next batch saved={man['next_batch']} restored={nb}")
-        frozen_now = fingerprints(restored, {f"model.{k}" for k in man["frozen"]})
+        frozen_now = fingerprints(restored, {f"model.{k}" for k in man["frozen"]}, fpv)
         for k, h in man["frozen"].items():
             if frozen_now.get(f"model.{k}") != h:
                 problems.append(f"frozen tensor {k} fingerprint differs")
@@ -1064,7 +1118,9 @@ class Checkpointer:
             raise RestoreCheckError(f"step {c['step']}: " + "; ".join(problems or ["check failed on another rank"]))
         checks_s = tc.s()
 
-        self._frozen_ref = dict(man["frozen"])
+        # the reference for the check at the next save, in the version that save computes (C1: an old manifest's values are version 1)
+        self._frozen_ref = dict(man["frozen"]) if fpv == FP_VERSION else \
+            {k[len("model."):]: v for k, v in fingerprints(restored, {f"model.{k}" for k in man["frozen"]}).items()}
         if skip:
             loader.add_skip(skip)
         return {"step": man["step"], "tokens": man["tokens"], "branch": c["branch"], "from_path": rel,
@@ -1097,7 +1153,7 @@ def run_retention(remote_run: str, keep: int = 3, protect_every: int = 0, dry_ru
                  or c["step"] in pins}
     if latest:
         protected.add(latest)
-    newest = {c["path"] for c in commits[-keep:]}
+    newest = {c["path"] for c in commits[-keep:]} if keep > 0 else set()     # C6: commits[-0:] is every commit
     committed = {c["path"] for c in commits}
     dirs = {}
     for o in st.list(""):
@@ -1141,7 +1197,10 @@ def export_safetensors(remote_run: str, model_factory, probe_fn, out_path: str, 
 
     root, run_id = remote_run.rstrip("/").rsplit("/", 1)
     ck = Checkpointer(run_id, local_root=tempfile.mkdtemp(), remote_root=root)
-    c = ck.candidates(step)[0]
+    cands = ck.candidates(step)
+    if not cands:                                                       # C7: was IndexError
+        raise CheckpointError(f"export: no committed checkpoint in {remote_run}" + (f" at step {step}" if step is not None else ""))
+    c = cands[0]
     man = ck.store.get_json(f"{c['path']}/{MANIFEST}")
     local_dir = os.path.join(ck.local_run, "export", c["path"])
     for n, s in man["files"].items():
@@ -1243,7 +1302,11 @@ def main():
         pins = ck.store.get_json("pins.json") if ck.store.exists("pins.json") else []
         ck.store.put_json("pins.json", sorted(set(pins) | {a.step}))
         return 0
-    c = ck.candidates(a.step)[0]
+    cands = ck.candidates(a.step)
+    if not cands:                                                       # C7: was IndexError
+        print(json.dumps({"step": a.step, "error": "no committed checkpoint" + (f" at step {a.step}" if a.step is not None else "")}))
+        return 1
+    c = cands[0]
     man = ck.store.get_json(f"{c['path']}/{MANIFEST}")
     bad = [n for n, s in man["files"].items() if ck.store.sha256(f"{c['path']}/{n}") != s["sha256"]]
     print(json.dumps({"step": c["step"], "path": c["path"], "files": len(man["files"]), "bad": bad}))
